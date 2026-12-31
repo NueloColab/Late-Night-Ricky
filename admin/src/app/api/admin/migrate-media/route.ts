@@ -70,6 +70,15 @@ export async function GET(request: Request) {
       return NextResponse.json({ undone: done.length, rowsChanged: changed });
     }
 
+    const summary = async (extra: Record<string, unknown> = {}) => {
+      const totals = (await sqlClient.unsafe(`select status, rewritten, count(*)::int as n, coalesce(sum(bytes),0)::bigint as bytes from media_migrations group by 1, 2`)) as any[];
+      const failed = (await sqlClient.unsafe(`select from_url, error from media_migrations where status = 'failed' limit 50`)) as any[];
+      return NextResponse.json({ ...extra, totals, failed, seconds: Math.round((Date.now() - started) / 1000) });
+    };
+    // Quick look only: no copying, no changes
+    if (q.get('status') === '1') return summary();
+    const budget = Math.min(Math.max(Number(q.get('budget')) || 35, 5), 220) * 1000;
+
     // 1. Find every Cloudinary address in the database
     const found = new Set<string>();
     for (const c of cols) {
@@ -88,7 +97,7 @@ export async function GET(request: Request) {
     const pending = (await sqlClient.unsafe(`select from_url from media_migrations where status = 'pending'`)) as any[];
     let copied = 0;
     for (const p of pending) {
-      if (Date.now() - started > 220000) break;
+      if (Date.now() - started > budget) break;
       const from = p.from_url as string;
       try {
         const res = await fetch(from, { cache: 'no-store' });
@@ -110,7 +119,7 @@ export async function GET(request: Request) {
       const done = (await sqlClient.unsafe(
         `select from_url, to_url from media_migrations where status = 'done' and rewritten = false order by length(from_url) desc`)) as any[];
       for (const d of done) {
-        if (Date.now() - started > 270000) break;
+        if (Date.now() - started > budget + 20000) break;
         for (const c of cols) {
           const cast = c.data_type === 'character varying' ? 'varchar' : c.data_type;
           const r = await sqlClient.unsafe(
@@ -123,9 +132,7 @@ export async function GET(request: Request) {
       }
     }
 
-    const totals = (await sqlClient.unsafe(`select status, rewritten, count(*)::int as n, coalesce(sum(bytes),0)::bigint as bytes from media_migrations group by 1, 2`)) as any[];
-    const failed = (await sqlClient.unsafe(`select from_url, error from media_migrations where status = 'failed' limit 50`)) as any[];
-    return NextResponse.json({ foundInDatabaseNow: found.size, copiedThisRun: copied, switchedThisRun: switched, rowsChanged, totals, failed, seconds: Math.round((Date.now() - started) / 1000) });
+    return summary({ foundInDatabaseNow: found.size, copiedThisRun: copied, switchedThisRun: switched, rowsChanged });
   } catch (e: any) {
     console.error('[migrate-media]', e);
     return NextResponse.json({ error: String(e?.message || e) }, { status: 500 });
