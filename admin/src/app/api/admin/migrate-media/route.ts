@@ -77,18 +77,35 @@ export async function GET(request: Request) {
     };
     // Quick look only: no copying, no changes
     if (q.get('status') === '1') return summary();
+    // Check that every copy actually opens from our storage
+    if (q.get('verify') === '1') {
+      const done = (await sqlClient.unsafe(`select from_url, to_url from media_migrations where status = 'done'`)) as any[];
+      const bad: any[] = [];
+      for (let i = 0; i < done.length; i += 20) {
+        await Promise.all(done.slice(i, i + 20).map(async (d: any) => {
+          try {
+            const r = await fetch(d.to_url, { method: 'HEAD', cache: 'no-store' });
+            if (!r.ok) bad.push({ to: d.to_url, status: r.status });
+          } catch (e: any) { bad.push({ to: d.to_url, status: String(e?.message || e) }); }
+        }));
+      }
+      return summary({ checked: done.length, notOpening: bad.length, bad: bad.slice(0, 20), sample: done.slice(0, 2).map((d: any) => d.to_url) });
+    }
     const budget = Math.min(Math.max(Number(q.get('budget')) || 35, 5), 220) * 1000;
 
     // 1. Find every Cloudinary address in the database
     const found = new Set<string>();
+    const hot: typeof cols = [];
     for (const c of cols) {
       const rows = (await sqlClient.unsafe(
         `select ${ident(c.column_name)}::text as v from ${ident(c.table_name)}
          where position('res.cloudinary.com/dfllse3az/' in ${ident(c.column_name)}::text) > 0`)) as any[];
+      if (rows.length) hot.push(c);
       for (const r of rows) for (const u of String(r.v).match(URL_RE) || []) found.add(u.replace(/[.,;]+$/, ''));
     }
+    const known = new Set(((await sqlClient.unsafe(`select from_url from media_migrations`)) as any[]).map((r) => r.from_url));
     for (const u of Array.from(found)) {
-      await sqlClient.unsafe(`insert into media_migrations (from_url) values ($1) on conflict do nothing`, [u] as any);
+      if (!known.has(u)) await sqlClient.unsafe(`insert into media_migrations (from_url) values ($1) on conflict do nothing`, [u] as any);
     }
 
     // 2. Copy what has not been copied yet
@@ -120,7 +137,7 @@ export async function GET(request: Request) {
         `select from_url, to_url from media_migrations where status = 'done' and rewritten = false order by length(from_url) desc`)) as any[];
       for (const d of done) {
         if (Date.now() - started > budget + 20000) break;
-        for (const c of cols) {
+        for (const c of hot) {
           const cast = c.data_type === 'character varying' ? 'varchar' : c.data_type;
           const r = await sqlClient.unsafe(
             `update ${ident(c.table_name)} set ${ident(c.column_name)} = replace(${ident(c.column_name)}::text, $1, $2)::${cast}
@@ -132,7 +149,7 @@ export async function GET(request: Request) {
       }
     }
 
-    return summary({ foundInDatabaseNow: found.size, copiedThisRun: copied, switchedThisRun: switched, rowsChanged });
+    return summary({ foundInDatabaseNow: found.size, columnsWithMedia: hot.map((c) => `${c.table_name}.${c.column_name}`), copiedThisRun: copied, switchedThisRun: switched, rowsChanged });
   } catch (e: any) {
     console.error('[migrate-media]', e);
     return NextResponse.json({ error: String(e?.message || e) }, { status: 500 });
